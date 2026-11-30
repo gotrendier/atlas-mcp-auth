@@ -35,6 +35,9 @@ from atlas_mcp_auth._upstream import GoogleUpstream, UpstreamError, _BaseUpstrea
 
 logger = logging.getLogger(__name__)
 
+_CONSENT_AUDIENCE = "atlas-mcp-auth:consent"
+_CONSENT_TTL = 300
+
 
 def normalize_domains(allowed_domain: str | Iterable[str] | None) -> tuple[str, ...]:
     """"a.com" / ["a.com", "@b.com"] / "a.com, b.com" / None → ("a.com", "b.com") / ()."""
@@ -62,6 +65,11 @@ class MCPOAuthProvider:
         state_ttl:            Seconds. Default 600.
         upstream:             Identity provider. Default: GoogleUpstream with the
                               google_* credentials.
+        require_consent:      After the upstream login, ask the user to approve the
+                              MCP client (its name and redirect host) before issuing
+                              a code. Default True (MCP security best practices:
+                              a proxy with one upstream client must get consent for
+                              each dynamically registered client).
     """
 
     def __init__(
@@ -77,10 +85,12 @@ class MCPOAuthProvider:
         code_ttl: int = 300,
         state_ttl: int = 600,
         upstream: _BaseUpstream | None = None,
+        require_consent: bool = True,
     ) -> None:
         if upstream is None:
             upstream = GoogleUpstream(google_client_id or "", google_client_secret or "")
         self.upstream = upstream
+        self.require_consent = require_consent
         self.allowed_domains = normalize_domains(allowed_domain)
         if not self.allowed_domains and isinstance(upstream, GoogleUpstream):
             # Any Google account in the world could log in.
@@ -337,6 +347,49 @@ class MCPOAuthProvider:
         self._db.delete_state(state_row["state"])
 
         return state_row["redirect_uri"], code, state_row["state"] or ""
+
+    # ── consent (between the upstream login and the MCP code) ─────────────────
+
+    def pending_request(self, google_state: str) -> dict | None:
+        """The waiting authorization for this upstream state: client_id, client_name,
+        redirect_uri. None if unknown or expired."""
+        row = self._db.get_state_by_google_state(google_state)
+        if row is None or row["expires_at"] < int(time.time()):
+            return None
+        client = self._db.get_client(row["client_id"]) or {}
+        return {
+            "client_id": row["client_id"],
+            "client_name": client.get("client_name") or "",
+            "redirect_uri": row["redirect_uri"],
+        }
+
+    def consent_ticket(self, google_state: str, user_email: str) -> str:
+        """Short-lived signed proof that `user_email` logged in for this state.
+        It has an audience, so it is never accepted as an access token."""
+        now = int(time.time())
+        return jwt.encode(
+            {"st": google_state, "em": user_email, "aud": _CONSENT_AUDIENCE,
+             "iat": now, "exp": now + _CONSENT_TTL},
+            self._jwt_secret, algorithm="HS256",
+        )
+
+    def read_consent_ticket(self, ticket: str) -> tuple[str, str] | None:
+        try:
+            payload = jwt.decode(
+                ticket, self._jwt_secret, algorithms=["HS256"], audience=_CONSENT_AUDIENCE,
+                options={"require": ["st", "em", "exp", "aud"]},
+            )
+        except jwt.InvalidTokenError:
+            return None
+        return payload["st"], payload["em"]
+
+    def deny_authorization(self, google_state: str) -> tuple[str, str] | None:
+        """The user said no: drop the waiting request. Returns (redirect_uri, client_state)."""
+        row = self._db.get_state_by_google_state(google_state)
+        if row is None:
+            return None
+        self._db.delete_state(row["state"])
+        return row["redirect_uri"], row["state"] or ""
 
     # ── helpers ───────────────────────────────────────────────────────────────
 

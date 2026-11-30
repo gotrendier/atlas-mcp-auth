@@ -28,6 +28,9 @@ class MCPAuthConfig:
         db_path:        SQLite file path. Default: oauth.db in cwd.
       Setting both Google and OIDC raises ValueError.
 
+    require_consent:    Show an approve/deny page naming the MCP client and its
+                        redirect host after the upstream login. Default True.
+
     MCP options:
         mcp_path:       Mount path for the MCP sub-app. Default: "/mcp".
         scopes:         OAuth scopes. Default: ["mcp"].
@@ -52,6 +55,7 @@ class MCPAuthConfig:
     oidc_client_secret: str | None = None
     db_path: Path = field(default_factory=lambda: Path("oauth.db"))
 
+    require_consent: bool = True
     mcp_path: str = "/mcp"
     scopes: list[str] = field(default_factory=lambda: ["mcp"])
     resource_name: str = "MCP server"

@@ -122,6 +122,7 @@ def setup_mcp_auth(mcp_asgi_app: Any, config: MCPAuthConfig) -> MCPAuthSetup:
             code_ttl=config.code_ttl,
             state_ttl=config.state_ttl,
             upstream=upstream,
+            require_consent=config.require_consent,
         )
         logger.info(
             "atlas-mcp-auth: OAuth enabled (login=%s, domains=%s, db=%s)",

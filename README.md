@@ -69,6 +69,12 @@ auth.apply(app)   # mounts /mcp, OAuth routes, path normalizer
 - Only `static_token` set → Bearer-only mode; OAuth routes are not mounted.
 - OAuth credentials all set (`JWT_SECRET` plus either the Google pair or the OIDC trio) → dual-auth mode; Bearer clients continue to work.
 - Google **and** OIDC credentials both set → `ValueError` at config time.
+- **Consent page** (`require_consent=True`, the default since v0.2.0): after the upstream login the user sees which
+  client (its registered name) wants access, as whom, and the host the code will be sent to, and clicks Allow or
+  Deny. Reason: the upstream login is silent when the user already has a session (Google, Authentik with implicit
+  consent) and any client can register itself, so without it a crafted `/authorize` link from a malicious client
+  would get a token for whoever clicks it (the "confused deputy" of the MCP security best practices). The page is
+  served with `frame-ancestors 'none'`; the Allow form carries a 5-minute signed ticket that only works once.
 - OAuth credentials **partially** set → OAuth is silently disabled; Bearer still works.
 
 Authenticated OAuth users are available in the ASGI scope as `scope["mcp_user"]` (the user's email).
@@ -108,6 +114,7 @@ Authentik setup: an OAuth2/OpenID provider (confidential, grant type `authorizat
 | `POST /revoke` | Token revocation |
 | `GET /oauth/google/callback` | Google callback (Google login) |
 | `GET /oauth/callback` | OIDC provider callback (OIDC login) |
+| `POST /oauth/consent` | The user allows or denies the MCP client (consent page) |
 | `GET /.well-known/oauth-authorization-server` | AS metadata (RFC 8414) |
 | `GET /.well-known/oauth-protected-resource/mcp` | PRM (RFC 9728) |
 
@@ -123,6 +130,7 @@ MCPAuthConfig(
     google_client_id=None,                 # Google OAuth credentials
     google_client_secret=None,
     jwt_secret=None,
+    require_consent=True,                  # approve/deny page after the upstream login
     oidc_issuer=None,                      # OIDC login instead of Google
     oidc_client_id=None,
     oidc_client_secret=None,
@@ -149,7 +157,7 @@ MCPAuthConfig(
 
 ## Changelog
 
-- **v0.2.0** — Login through any OpenID Connect provider (`oidc_issuer`, `oidc_client_id`, `oidc_client_secret`; callback `/oauth/callback`). `allowed_domain` accepts several domains, or `None` with OIDC. `GoogleUpstream` / `OIDCUpstream` exported. Google mode unchanged.
+- **v0.2.0** — Login through any OpenID Connect provider (`oidc_issuer`, `oidc_client_id`, `oidc_client_secret`; callback `/oauth/callback`). `allowed_domain` accepts several domains, or `None` with OIDC. `GoogleUpstream` / `OIDCUpstream` exported. **Consent page** after the upstream login (`POST /oauth/consent`), on by default also for Google (`require_consent=False` restores the v0.1 behaviour).
 - **v0.1.0** — Initial release (extracted from pulse).
 
 ## Design decisions vs pulse

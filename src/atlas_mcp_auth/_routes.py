@@ -6,6 +6,7 @@ mount_oauth_routes() wires all RFC-compliant endpoints onto a FastAPI app:
   POST  /token                                    — code/refresh → JWT
   POST  /revoke                                   — token revocation
   GET   /oauth/google/callback | /oauth/callback  — upstream callback (Google | OIDC)
+  POST  /oauth/consent                            — the user approves or denies the client
   GET   /.well-known/oauth-authorization-server   — AS metadata (RFC 8414)
   GET   /.well-known/oauth-protected-resource/... — PRM (RFC 9728)
 
@@ -45,7 +46,7 @@ def mount_oauth_routes(
     from mcp.server.auth.routes import create_auth_routes, create_protected_resource_routes
     from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
 
-    from atlas_mcp_auth._google import make_callback_route
+    from atlas_mcp_auth._google import make_callback_route, make_consent_route
 
     base = config.base_url.rstrip("/")
     issuer = AnyHttpUrl(base)
@@ -75,7 +76,8 @@ def mount_oauth_routes(
         resource_name=config.resource_name,
     )
 
-    callback_route = make_callback_route(provider, provider.upstream, base)
+    callback_route = make_callback_route(provider, provider.upstream, base, config.resource_name)
+    consent_route = make_consent_route(provider, config.resource_name)
 
     # Prepend patched AS metadata route so it wins over the SDK's version.
     # The SDK hardcodes token_endpoint_auth_methods_supported without "none";
@@ -84,7 +86,7 @@ def mount_oauth_routes(
         issuer, reg_options, rev_options
     )
 
-    all_routes = [patched_as_metadata_route] + auth_routes + pr_routes + [callback_route]
+    all_routes = [patched_as_metadata_route] + auth_routes + pr_routes + [callback_route, consent_route]
 
     # Mount via a Starlette sub-app at "/". Must come after all explicit
     # FastAPI routes so they take priority.

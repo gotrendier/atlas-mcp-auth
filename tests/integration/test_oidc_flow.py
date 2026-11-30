@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import secrets
 from urllib.parse import parse_qs, urlparse
 
@@ -33,7 +34,7 @@ async def _echo_mcp(scope, receive, send):
     await send({"type": "http.response.body", "body": body})
 
 
-def _app(tmp_path, email: str, allowed_domain) -> TestClient:
+def _app(tmp_path, email: str, allowed_domain, **extra) -> TestClient:
     cfg = MCPAuthConfig(
         base_url=BASE,
         allowed_domain=allowed_domain,
@@ -42,10 +43,13 @@ def _app(tmp_path, email: str, allowed_domain) -> TestClient:
         oidc_client_secret="csecret",
         jwt_secret="j" * 32,
         db_path=tmp_path / "oauth.db",
+        resource_name="brain",
+        **extra,
     )
     setup = setup_mcp_auth(_echo_mcp, cfg)
     setup.oauth_provider.upstream._transport = oidc_transport(email=email)
     app = FastAPI()
+    app.state._atlas_provider = setup.oauth_provider
     setup.apply(app)
     return TestClient(app, base_url=BASE, follow_redirects=False)
 
@@ -78,6 +82,16 @@ def _login(client: TestClient) -> tuple[str, str, str, object]:
     return client_id, verifier, parse_qs(location.query)["state"][0], location
 
 
+def _ticket(page) -> str:
+    assert page.status_code == 200, page.text
+    return re.search(r"name=ticket value='([^']+)'", page.text).group(1)
+
+
+def _consent(client: TestClient, upstream_state: str, decision: str = "allow"):
+    page = client.get("/oauth/callback", params={"code": "good", "state": upstream_state})
+    return page, client.post("/oauth/consent", data={"ticket": _ticket(page), "decision": decision})
+
+
 def test_metadata_and_callback_route(tmp_path):
     with _app(tmp_path, "ana@a.com", None) as client:
         meta = client.get("/.well-known/oauth-authorization-server").json()
@@ -95,7 +109,12 @@ def test_full_flow(tmp_path):
         assert qs["redirect_uri"] == [f"{BASE}/oauth/callback"]
         assert qs["client_id"] == ["cid"]
 
-        back = client.get("/oauth/callback", params={"code": "good", "state": upstream_state})
+        page, back = _consent(client, upstream_state)
+        # The page names the client, the resource, the user and where the code goes
+        assert "<b>test</b> wants to use <b>brain</b> as <b>ana@b.mx</b>" in page.text
+        assert "<code>claude.ai</code>" in page.text
+        assert page.headers["x-frame-options"] == "DENY"
+        assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
         assert back.status_code == 302, back.text
         final = urlparse(back.headers["location"])
         assert final.geturl().startswith(CLIENT_REDIRECT)
@@ -142,3 +161,42 @@ def test_unknown_state(tmp_path, state):
     with _app(tmp_path, "ana@a.com", None) as client:
         resp = client.get("/oauth/callback", params={"code": "good", "state": state})
         assert resp.status_code == 400
+
+
+def test_consent_denied(tmp_path):
+    with _app(tmp_path, "ana@a.com", None) as client:
+        _, _, upstream_state, _ = _login(client)
+        _, back = _consent(client, upstream_state, decision="deny")
+        assert back.status_code == 302
+        q = parse_qs(urlparse(back.headers["location"]).query)
+        assert q == {"error": ["access_denied"], "state": ["client-state"]}
+
+
+def test_consent_ticket_single_use(tmp_path):
+    with _app(tmp_path, "ana@a.com", None) as client:
+        _, _, upstream_state, _ = _login(client)
+        page, back = _consent(client, upstream_state)
+        assert back.status_code == 302
+        again = client.post("/oauth/consent", data={"ticket": _ticket(page), "decision": "allow"})
+        assert again.status_code == 400
+
+
+def test_forged_or_foreign_tickets_rejected(tmp_path):
+    with _app(tmp_path, "ana@a.com", None) as client:
+        _, _, upstream_state, _ = _login(client)
+        provider = client.app.state._atlas_provider
+        # An access token is not a consent ticket…
+        access = provider._issue_jwt("ana@a.com", ["mcp"])
+        assert client.post("/oauth/consent", data={"ticket": access, "decision": "allow"}).status_code == 400
+        assert client.post("/oauth/consent", data={"ticket": "junk", "decision": "allow"}).status_code == 400
+        # …and a consent ticket is not an access token.
+        ticket = provider.consent_ticket(upstream_state, "ana@a.com")
+        assert client.post("/mcp/", headers={"Authorization": f"Bearer {ticket}"}, json={}).status_code == 401
+
+
+def test_without_consent_redirects_directly(tmp_path):
+    with _app(tmp_path, "ana@a.com", None, require_consent=False) as client:
+        _, _, upstream_state, _ = _login(client)
+        back = client.get("/oauth/callback", params={"code": "good", "state": upstream_state})
+        assert back.status_code == 302
+        assert "code" in parse_qs(urlparse(back.headers["location"]).query)
