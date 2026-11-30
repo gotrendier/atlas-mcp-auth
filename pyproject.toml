@@ -1,7 +1,7 @@
 [project]
 name = "atlas-mcp-auth"
-version = "0.1.0"
-description = "Dual-auth ASGI middleware for MCP servers: static Bearer + OAuth 2.1 with DCR and Google"
+version = "0.2.0"
+description = "Dual-auth ASGI middleware for MCP servers: static Bearer + OAuth 2.1 with DCR and Google or any OIDC provider"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.110.0",

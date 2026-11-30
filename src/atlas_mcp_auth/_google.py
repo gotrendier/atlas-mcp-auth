@@ -1,29 +1,188 @@
-"""Google OAuth 2.0 callback route for MCP OAuth servers.
+"""Callback and consent routes of the upstream login.
 
-GET /oauth/google/callback
-  - Exchanges Google's code for an ID token
-  - Validates the user's email against the configured allowed domain
-  - Calls provider.complete_authorization() to issue an MCP auth code
-  - Redirects back to the MCP client's redirect_uri
+GET  <upstream.callback_path>   (/oauth/google/callback for Google, /oauth/callback for OIDC)
+  - Exchanges the upstream code for the user's email (upstream.fetch_email)
+  - Checks the email against the allowed domains, if any are configured
+  - With require_consent (default): shows a page naming the MCP client and the
+    host it will send the code to, with Allow / Deny buttons (POST /oauth/consent)
+  - Without it: issues the MCP auth code and redirects back to the client
+
+POST /oauth/consent
+  - Allow: provider.complete_authorization() → redirect to the client with the code
+  - Deny:  redirect to the client with error=access_denied
+
+Why the consent page: the upstream login (Google, or Authentik with implicit
+consent) is silent when the user already has a session, and any client can
+register itself (DCR). Without it, a link to /authorize from a malicious client
+would hand that client a token for whoever clicks it.
+
+The module keeps its v0.1 name; make_google_callback_route() is kept for
+backwards compatibility.
 """
 from __future__ import annotations
 
+import html
 import logging
 from typing import TYPE_CHECKING
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
-import httpx
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.routing import Route
 
+from atlas_mcp_auth._upstream import GoogleUpstream, UpstreamError
+
 if TYPE_CHECKING:
     from atlas_mcp_auth._provider import MCPOAuthProvider
+    from atlas_mcp_auth._upstream import _BaseUpstream
 
 logger = logging.getLogger(__name__)
 
-_GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
-_GOOGLE_USERINFO_URL = "https://www.googleapis.com/oauth2/v3/userinfo"
+CONSENT_PATH = "/oauth/consent"
+
+_SECURITY_HEADERS = {
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    # No form-action: the POST answers with a 302 to the client, which
+    # Chrome and Safari would block under form-action 'self'.
+    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+}
+
+_STYLE = (
+    "body{font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem;line-height:1.5}"
+    "code{background:#eee;padding:0 .25rem;border-radius:3px}"
+    "button{font-size:1rem;padding:.5rem 1.25rem;margin-right:.5rem;cursor:pointer}"
+)
+
+
+def _page(title: str, body_html: str, status: int) -> HTMLResponse:
+    return HTMLResponse(
+        f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+        f"<title>{html.escape(title)}</title><style>{_STYLE}</style>"
+        f"<h1>{html.escape(title)}</h1>{body_html}",
+        status_code=status,
+        headers=_SECURITY_HEADERS,
+    )
+
+
+def _message(title: str, message: str, status: int) -> HTMLResponse:
+    return _page(title, f"<p>{html.escape(message)}</p>", status)
+
+
+def _back_to_client(redirect_uri: str, params: dict) -> RedirectResponse:
+    sep = "&" if "?" in redirect_uri else "?"
+    return RedirectResponse(url=f"{redirect_uri}{sep}{urlencode(params)}", status_code=302)
+
+
+def _issue_code(provider: "MCPOAuthProvider", state: str, email: str) -> Response:
+    try:
+        redirect_uri, auth_code, client_state = provider.complete_authorization(
+            google_state=state,
+            user_email=email,
+        )
+    except ValueError as exc:
+        logger.warning("complete_authorization failed: %s", exc)
+        return _message("Authorization error", str(exc), 400)
+
+    params: dict = {"code": auth_code}
+    if client_state:
+        params["state"] = client_state
+    logger.info("Auth complete for %s → %s", email, redirect_uri)
+    return _back_to_client(redirect_uri, params)
+
+
+def make_callback_route(
+    provider: "MCPOAuthProvider",
+    upstream: "_BaseUpstream",
+    base_url: str,
+    resource_name: str = "MCP server",
+) -> Route:
+    """Return the Starlette Route for GET <upstream.callback_path>."""
+
+    callback_uri = f"{base_url.rstrip('/')}{upstream.callback_path}"
+
+    async def handle(request: Request) -> Response:
+        error = request.query_params.get("error")
+        if error:
+            logger.warning("%s OAuth error: %s", upstream.name, error)
+            return _message("Authentication error", f"{upstream.name} reported: {error}", 400)
+
+        code = request.query_params.get("code")
+        state = request.query_params.get("state")  # the upstream ("google_") state
+        if not code or not state:
+            return _message("Invalid request", "Missing code or state parameters.", 400)
+
+        try:
+            email = await upstream.fetch_email(code, callback_uri)
+        except UpstreamError as exc:
+            return _message("Authentication error", str(exc), 502)
+
+        if not provider.email_allowed(email):
+            logger.warning("Auth denied for %s (allowed domains: %s)", email, provider.allowed_domains)
+            return _message(
+                "Access denied",
+                f"Your account ({email}) is not authorised. "
+                f"Allowed domains: {', '.join('@' + d for d in provider.allowed_domains)}.",
+                403,
+            )
+
+        if not provider.require_consent:
+            return _issue_code(provider, state, email)
+
+        pending = provider.pending_request(state)
+        if pending is None:
+            return _message("Authorization error", "Unknown or expired authorization request.", 400)
+        return _consent_page(provider, state, email, pending, resource_name)
+
+    return Route(upstream.callback_path, endpoint=handle, methods=["GET"])
+
+
+def _consent_page(
+    provider: "MCPOAuthProvider", state: str, email: str, pending: dict, resource_name: str
+) -> HTMLResponse:
+    host = urlparse(pending["redirect_uri"]).netloc or pending["redirect_uri"]
+    client = pending["client_name"] or "An unnamed application"
+    ticket = provider.consent_ticket(state, email)
+    e = html.escape
+    body = (
+        f"<p><b>{e(client)}</b> wants to use <b>{e(resource_name)}</b> as <b>{e(email)}</b>.</p>"
+        f"<p>If you allow it, access is sent to <code>{e(host)}</code>. "
+        f"Only allow it if you have just added this connector yourself "
+        f"(Claude sends it to <code>claude.ai</code>, Claude Code to <code>localhost</code>).</p>"
+        f"<form method=post action='{CONSENT_PATH}'>"
+        f"<input type=hidden name=ticket value='{e(ticket, quote=True)}'>"
+        f"<button name=decision value=allow>Allow</button>"
+        f"<button name=decision value=deny>Deny</button>"
+        f"</form>"
+    )
+    return _page(f"Allow access to {resource_name}?", body, 200)
+
+
+def make_consent_route(provider: "MCPOAuthProvider", resource_name: str = "MCP server") -> Route:
+    """Return the Starlette Route for POST /oauth/consent."""
+
+    async def handle(request: Request) -> Response:
+        form = await request.form()
+        read = provider.read_consent_ticket(str(form.get("ticket") or ""))
+        if read is None:
+            return _message("Authorization error", "This page has expired. Connect again.", 400)
+        state, email = read
+
+        if form.get("decision") == "allow":
+            return _issue_code(provider, state, email)
+
+        denied = provider.deny_authorization(state)
+        if denied is None:
+            return _message("Authorization error", "Unknown or expired authorization request.", 400)
+        redirect_uri, client_state = denied
+        logger.info("Consent denied by %s for %s", email, redirect_uri)
+        params = {"error": "access_denied"}
+        if client_state:
+            params["state"] = client_state
+        return _back_to_client(redirect_uri, params)
+
+    return Route(CONSENT_PATH, endpoint=handle, methods=["POST"])
 
 
 def make_google_callback_route(
@@ -33,99 +192,8 @@ def make_google_callback_route(
     base_url: str,
     allowed_domain: str,
 ) -> Route:
-    """Return the Starlette Route for GET /oauth/google/callback."""
-
-    async def handle(request: Request) -> Response:
-        error = request.query_params.get("error")
-        if error:
-            logger.warning("Google OAuth error: %s", error)
-            return HTMLResponse(
-                f"<h1>Authentication error</h1><p>Google reported: {error}</p>",
-                status_code=400,
-            )
-
-        code = request.query_params.get("code")
-        state = request.query_params.get("state")  # this is the google_state
-
-        if not code or not state:
-            return HTMLResponse(
-                "<h1>Invalid request</h1><p>Missing code or state parameters.</p>",
-                status_code=400,
-            )
-
-        callback_uri = f"{base_url.rstrip('/')}/oauth/google/callback"
-
-        async with httpx.AsyncClient() as client:
-            resp = await client.post(
-                _GOOGLE_TOKEN_URL,
-                data={
-                    "code": code,
-                    "client_id": google_client_id,
-                    "client_secret": google_client_secret,
-                    "redirect_uri": callback_uri,
-                    "grant_type": "authorization_code",
-                },
-                headers={"Accept": "application/json"},
-            )
-
-        if resp.status_code != 200:
-            logger.error("Google token exchange failed: %s %s", resp.status_code, resp.text)
-            return HTMLResponse(
-                "<h1>Authentication error</h1><p>Google token exchange failed.</p>",
-                status_code=502,
-            )
-
-        token_data = resp.json()
-        access_token = token_data.get("access_token")
-        if not access_token:
-            return HTMLResponse(
-                "<h1>Authentication error</h1><p>Google did not return an access_token.</p>",
-                status_code=502,
-            )
-
-        async with httpx.AsyncClient() as client:
-            userinfo_resp = await client.get(
-                _GOOGLE_USERINFO_URL,
-                headers={"Authorization": f"Bearer {access_token}"},
-            )
-
-        if userinfo_resp.status_code != 200:
-            logger.error("Google userinfo failed: %s", userinfo_resp.status_code)
-            return HTMLResponse(
-                "<h1>Authentication error</h1><p>Could not retrieve user profile.</p>",
-                status_code=502,
-            )
-
-        userinfo = userinfo_resp.json()
-        email: str = userinfo.get("email", "").lower()
-
-        if not email.endswith(f"@{allowed_domain}"):
-            logger.warning("Auth denied for %s (not @%s)", email, allowed_domain)
-            return HTMLResponse(
-                f"<h1>Access denied</h1>"
-                f"<p>Only @{allowed_domain} accounts are allowed. "
-                f"Your account ({email}) is not authorised.</p>",
-                status_code=403,
-            )
-
-        try:
-            redirect_uri, auth_code, client_state = provider.complete_authorization(
-                google_state=state,
-                user_email=email,
-            )
-        except ValueError as exc:
-            logger.warning("complete_authorization failed: %s", exc)
-            return HTMLResponse(
-                f"<h1>Authorization error</h1><p>{exc}</p>",
-                status_code=400,
-            )
-
-        qs_params: dict = {"code": auth_code}
-        if client_state:
-            qs_params["state"] = client_state
-
-        final_url = f"{redirect_uri}?{urlencode(qs_params)}"
-        logger.info("Auth complete for %s → %s", email, redirect_uri)
-        return RedirectResponse(url=final_url, status_code=302)
-
-    return Route("/oauth/google/callback", endpoint=handle, methods=["GET"])
+    """v0.1 signature: the Google callback route. `allowed_domain` is ignored
+    (the provider's own allowed domains apply)."""
+    return make_callback_route(
+        provider, GoogleUpstream(google_client_id, google_client_secret), base_url
+    )

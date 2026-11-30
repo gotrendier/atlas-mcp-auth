@@ -4,7 +4,8 @@ Implements OAuthAuthorizationServerProvider (MCP SDK protocol).
 Access tokens are HS256 JWTs (verified locally, not stored).
 Refresh tokens and auth codes are stored in an OAuthDB instance.
 
-Identity provider: Google OAuth → configurable domain restriction.
+Identity provider: an upstream (GoogleUpstream or OIDCUpstream, e.g. Authentik)
+→ optional email-domain restriction.
 DCR: enabled — claude.ai registers automatically on first connect.
 """
 from __future__ import annotations
@@ -12,8 +13,8 @@ from __future__ import annotations
 import logging
 import secrets
 import time
+from collections.abc import Iterable
 from typing import Any
-from urllib.parse import urlencode
 
 import jwt
 from pydantic import AnyUrl
@@ -22,6 +23,7 @@ from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
     AuthorizationParams,
+    AuthorizeError,
     RefreshToken,
     RegistrationError,
     TokenError,
@@ -29,44 +31,75 @@ from mcp.server.auth.provider import (
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
 from atlas_mcp_auth._db import OAuthDB
+from atlas_mcp_auth._upstream import GoogleUpstream, UpstreamError, _BaseUpstream
 
 logger = logging.getLogger(__name__)
 
+_CONSENT_AUDIENCE = "atlas-mcp-auth:consent"
+_CONSENT_TTL = 300
+
+
+def normalize_domains(allowed_domain: str | Iterable[str] | None) -> tuple[str, ...]:
+    """"a.com" / ["a.com", "@b.com"] / "a.com, b.com" / None → ("a.com", "b.com") / ()."""
+    if allowed_domain is None:
+        return ()
+    items = allowed_domain.split(",") if isinstance(allowed_domain, str) else allowed_domain
+    return tuple(d.strip().lower().lstrip("@") for d in items if d and d.strip())
+
 
 class MCPOAuthProvider:
-    """OAuth 2.1 authorization server backed by Google + SQLite.
+    """OAuth 2.1 authorization server backed by an upstream login + SQLite.
 
     Args:
-        google_client_id:     Google OAuth2 app client ID.
-        google_client_secret: Google OAuth2 app client secret.
+        google_client_id:     Google OAuth2 app client ID (ignored if `upstream` is given).
+        google_client_secret: Google OAuth2 app client secret (ignored if `upstream` is given).
         jwt_secret:           HS256 signing secret (min 32 bytes).
         base_url:             Public base URL of this server (no trailing slash).
-        allowed_domain:       Email domain to accept. E.g. "mycompany.com".
+        allowed_domain:       Email domain(s) to accept: "a.com", ["a.com", "b.com"] or
+                              "a.com,b.com". None or empty = any email the upstream lets
+                              through (only with an OIDCUpstream, whose own policy decides).
         db:                   OAuthDB instance for persistence.
         access_token_ttl:     Seconds. Default 3600.
         refresh_token_ttl:    Seconds. Default 2592000 (30 days).
         code_ttl:             Seconds. Default 300.
         state_ttl:            Seconds. Default 600.
+        upstream:             Identity provider. Default: GoogleUpstream with the
+                              google_* credentials.
+        require_consent:      After the upstream login, ask the user to approve the
+                              MCP client (its name and redirect host) before issuing
+                              a code. Default True (MCP security best practices:
+                              a proxy with one upstream client must get consent for
+                              each dynamically registered client).
     """
 
     def __init__(
         self,
-        google_client_id: str,
-        google_client_secret: str,
+        google_client_id: str | None,
+        google_client_secret: str | None,
         jwt_secret: str,
         base_url: str,
-        allowed_domain: str,
+        allowed_domain: str | Iterable[str] | None,
         db: OAuthDB,
         access_token_ttl: int = 3600,
         refresh_token_ttl: int = 30 * 86400,
         code_ttl: int = 300,
         state_ttl: int = 600,
+        upstream: _BaseUpstream | None = None,
+        require_consent: bool = True,
     ) -> None:
+        if upstream is None:
+            upstream = GoogleUpstream(google_client_id or "", google_client_secret or "")
+        self.upstream = upstream
+        self.require_consent = require_consent
+        self.allowed_domains = normalize_domains(allowed_domain)
+        if not self.allowed_domains and isinstance(upstream, GoogleUpstream):
+            # Any Google account in the world could log in.
+            raise ValueError("allowed_domain is required with Google login")
         self._google_client_id = google_client_id
         self._google_client_secret = google_client_secret
         self._jwt_secret = jwt_secret
         self._base_url = base_url.rstrip("/")
-        self._allowed_domain = allowed_domain
+        self._allowed_domain = allowed_domain  # v0.1 attribute, kept for compatibility
         self._db = db
         self._access_token_ttl = access_token_ttl
         self._refresh_token_ttl = refresh_token_ttl
@@ -104,7 +137,14 @@ class MCPOAuthProvider:
         )
         logger.info("DCR: registered client %s (%s)", client_info.client_id, client_info.client_name)
 
-    # ── authorization: redirect to Google ────────────────────────────────────
+    def email_allowed(self, email: str) -> bool:
+        """True if no domains are configured or the email ends in one of them."""
+        if not self.allowed_domains:
+            return bool(email)
+        email = email.lower()
+        return any(email.endswith(f"@{d}") for d in self.allowed_domains)
+
+    # ── authorization: redirect to the upstream login ────────────────────────
 
     async def authorize(
         self, client: OAuthClientInformationFull, params: AuthorizationParams
@@ -122,17 +162,11 @@ class MCPOAuthProvider:
             google_state=google_state,
             expires_at=now + self._state_ttl,
         )
-        callback_uri = f"{self._base_url}/oauth/google/callback"
-        qs = urlencode({
-            "client_id": self._google_client_id,
-            "redirect_uri": callback_uri,
-            "response_type": "code",
-            "scope": "openid email profile",
-            "state": google_state,
-            "access_type": "online",
-            "prompt": "select_account",
-        })
-        return f"https://accounts.google.com/o/oauth2/v2/auth?{qs}"
+        callback_uri = f"{self._base_url}{self.upstream.callback_path}"
+        try:
+            return await self.upstream.authorization_url(google_state, callback_uri)
+        except UpstreamError as exc:
+            raise AuthorizeError("temporarily_unavailable", str(exc)) from exc
 
     # ── code loading & exchange ───────────────────────────────────────────────
 
@@ -265,7 +299,7 @@ class MCPOAuthProvider:
             return None
 
         email: str = payload.get("sub", "")
-        if not email.endswith(f"@{self._allowed_domain}"):
+        if not self.email_allowed(email):
             return None
 
         return AccessToken(
@@ -275,14 +309,15 @@ class MCPOAuthProvider:
             expires_at=payload.get("exp"),
         )
 
-    # ── Google callback helper ────────────────────────────────────────────────
+    # ── upstream callback helper ──────────────────────────────────────────────
 
     def complete_authorization(
         self,
         google_state: str,
         user_email: str,
     ) -> tuple[str, str, str]:
-        """Called by the Google callback handler after successful Google login.
+        """Called by the upstream callback handler after a successful login.
+        (`google_state` is the state sent to the upstream; v0.1 name.)
 
         Looks up the pending OAuth state, issues an authorization code, and
         returns (redirect_uri, code, original_client_state).
@@ -312,6 +347,49 @@ class MCPOAuthProvider:
         self._db.delete_state(state_row["state"])
 
         return state_row["redirect_uri"], code, state_row["state"] or ""
+
+    # ── consent (between the upstream login and the MCP code) ─────────────────
+
+    def pending_request(self, google_state: str) -> dict | None:
+        """The waiting authorization for this upstream state: client_id, client_name,
+        redirect_uri. None if unknown or expired."""
+        row = self._db.get_state_by_google_state(google_state)
+        if row is None or row["expires_at"] < int(time.time()):
+            return None
+        client = self._db.get_client(row["client_id"]) or {}
+        return {
+            "client_id": row["client_id"],
+            "client_name": client.get("client_name") or "",
+            "redirect_uri": row["redirect_uri"],
+        }
+
+    def consent_ticket(self, google_state: str, user_email: str) -> str:
+        """Short-lived signed proof that `user_email` logged in for this state.
+        It has an audience, so it is never accepted as an access token."""
+        now = int(time.time())
+        return jwt.encode(
+            {"st": google_state, "em": user_email, "aud": _CONSENT_AUDIENCE,
+             "iat": now, "exp": now + _CONSENT_TTL},
+            self._jwt_secret, algorithm="HS256",
+        )
+
+    def read_consent_ticket(self, ticket: str) -> tuple[str, str] | None:
+        try:
+            payload = jwt.decode(
+                ticket, self._jwt_secret, algorithms=["HS256"], audience=_CONSENT_AUDIENCE,
+                options={"require": ["st", "em", "exp", "aud"]},
+            )
+        except jwt.InvalidTokenError:
+            return None
+        return payload["st"], payload["em"]
+
+    def deny_authorization(self, google_state: str) -> tuple[str, str] | None:
+        """The user said no: drop the waiting request. Returns (redirect_uri, client_state)."""
+        row = self._db.get_state_by_google_state(google_state)
+        if row is None:
+            return None
+        self._db.delete_state(row["state"])
+        return row["redirect_uri"], row["state"] or ""
 
     # ── helpers ───────────────────────────────────────────────────────────────
 
