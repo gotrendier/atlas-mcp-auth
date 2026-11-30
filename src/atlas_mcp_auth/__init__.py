@@ -13,6 +13,9 @@ Quickstart
         google_client_secret=os.getenv("GOOGLE_CLIENT_SECRET"),
         jwt_secret=os.getenv("JWT_SECRET"),
     )
+    # or, to log in with an OpenID Connect provider (e.g. Authentik) instead of Google:
+    #   oidc_issuer="https://auth.example.com/application/o/my-app/",
+    #   oidc_client_id=..., oidc_client_secret=...,
 
     mcp_asgi_app = mcp.streamable_http_app()
     auth = setup_mcp_auth(mcp_asgi_app, config)
@@ -30,17 +33,21 @@ from atlas_mcp_auth._db import OAuthDB
 from atlas_mcp_auth._middleware import MCPDualAuth, MCPPathNormalizer
 from atlas_mcp_auth._provider import MCPOAuthProvider
 from atlas_mcp_auth._routes import mount_oauth_routes
+from atlas_mcp_auth._upstream import GoogleUpstream, OIDCUpstream, UpstreamError
 
 if TYPE_CHECKING:
     pass
 
 __all__ = [
+    "GoogleUpstream",
     "MCPAuthConfig",
     "MCPAuthSetup",
     "MCPDualAuth",
     "MCPOAuthProvider",
     "MCPPathNormalizer",
     "OAuthDB",
+    "OIDCUpstream",
+    "UpstreamError",
     "mount_oauth_routes",
     "setup_mcp_auth",
 ]
@@ -92,6 +99,17 @@ def setup_mcp_auth(mcp_asgi_app: Any, config: MCPAuthConfig) -> MCPAuthSetup:
 
     if config.oauth_enabled:
         db = OAuthDB(config.db_path)
+        if config.upstream_kind == "oidc":
+            upstream = OIDCUpstream(
+                config.oidc_issuer,  # type: ignore[arg-type]
+                config.oidc_client_id,  # type: ignore[arg-type]
+                config.oidc_client_secret,  # type: ignore[arg-type]
+            )
+        else:
+            upstream = GoogleUpstream(
+                config.google_client_id,  # type: ignore[arg-type]
+                config.google_client_secret,  # type: ignore[arg-type]
+            )
         oauth_provider = MCPOAuthProvider(
             google_client_id=config.google_client_id,  # type: ignore[arg-type]
             google_client_secret=config.google_client_secret,  # type: ignore[arg-type]
@@ -103,10 +121,12 @@ def setup_mcp_auth(mcp_asgi_app: Any, config: MCPAuthConfig) -> MCPAuthSetup:
             refresh_token_ttl=config.refresh_token_ttl,
             code_ttl=config.code_ttl,
             state_ttl=config.state_ttl,
+            upstream=upstream,
         )
         logger.info(
-            "atlas-mcp-auth: OAuth enabled (domain=%s, db=%s)",
-            config.allowed_domain,
+            "atlas-mcp-auth: OAuth enabled (login=%s, domains=%s, db=%s)",
+            upstream.name,
+            ", ".join(oauth_provider.allowed_domains) or "any allowed by the provider",
             config.db_path,
         )
     elif config.static_token:

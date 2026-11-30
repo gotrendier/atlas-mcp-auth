@@ -5,12 +5,12 @@ Dual-auth ASGI middleware for MCP servers. Supports two authentication paths on 
 | Client | Mechanism |
 |--------|-----------|
 | Claude Code / Desktop, war-room, scripts | Static Bearer token (`MCP_AUTH_TOKEN`) |
-| Claude.ai web | OAuth 2.1 + DCR (RFC 7591) via Google, domain-restricted |
+| Claude.ai web, Claude Code | OAuth 2.1 + DCR (RFC 7591); the user logs in with Google (domain-restricted) or with any OpenID Connect provider such as Authentik |
 
 ## Installation
 
 ```bash
-pip install "atlas-mcp-auth @ git+https://github.com/gotrendier/atlas-mcp-auth.git@v0.1.0"
+pip install "atlas-mcp-auth @ git+https://github.com/gotrendier/atlas-mcp-auth.git@v0.2.0"
 ```
 
 ## Quickstart
@@ -45,6 +45,20 @@ app = FastAPI(lifespan=lifespan)
 def health():
     return {"status": "ok"}
 
+# Or log in through an OpenID Connect provider (Authentik, Keycloak…) instead of Google.
+# Who may enter is then decided by the provider's policies; allowed_domain may be None
+# or a list as an extra safety net.
+config = MCPAuthConfig(
+    base_url=os.environ["MCP_BASE_URL"],
+    allowed_domain=None,                       # or ["mycompany.com", "mycompany.mx"]
+    oidc_issuer=os.environ["OIDC_ISSUER"],     # "https://auth.example.com/application/o/my-app/"
+    oidc_client_id=os.environ["OIDC_CLIENT_ID"],
+    oidc_client_secret=os.environ["OIDC_CLIENT_SECRET"],
+    jwt_secret=os.environ["JWT_SECRET"],
+    db_path=Path("/data/oauth.db"),
+    refresh_token_ttl=7 * 86400,               # re-login (and re-check the policy) weekly
+)
+
 auth = setup_mcp_auth(mcp.streamable_http_app(), config)
 auth.apply(app)   # mounts /mcp, OAuth routes, path normalizer
 ```
@@ -53,7 +67,8 @@ auth.apply(app)   # mounts /mcp, OAuth routes, path normalizer
 
 - **Neither** `static_token` nor OAuth credentials set → `/mcp` returns **503** (fail-closed).
 - Only `static_token` set → Bearer-only mode; OAuth routes are not mounted.
-- OAuth credentials (`GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `JWT_SECRET`) all set → dual-auth mode; Bearer clients continue to work.
+- OAuth credentials all set (`JWT_SECRET` plus either the Google pair or the OIDC trio) → dual-auth mode; Bearer clients continue to work.
+- Google **and** OIDC credentials both set → `ValueError` at config time.
 - OAuth credentials **partially** set → OAuth is silently disabled; Bearer still works.
 
 Authenticated OAuth users are available in the ASGI scope as `scope["mcp_user"]` (the user's email).
@@ -74,6 +89,15 @@ MCP_BASE_URL=https://my-server.fly.dev
 
 Google Cloud Console setup: add `https://my-server.fly.dev/oauth/google/callback` as an authorized redirect URI.
 
+### OpenID Connect (e.g. Authentik)
+
+| Secret / setting | Description |
+|------------------|-------------|
+| `oidc_issuer` | The provider's issuer URL; endpoints come from `<issuer>/.well-known/openid-configuration` (fetched on the first login, cached) |
+| `oidc_client_id`, `oidc_client_secret` | A **confidential** client of the provider |
+
+Authentik setup: an OAuth2/OpenID provider (confidential, grant type `authorization_code`, scopes `openid email profile`), strict redirect URI `https://my-server.fly.dev/oauth/callback`, and an application bound to the users or groups that may enter. The issuer is the provider's "OpenID Configuration Issuer" (`https://<authentik>/application/o/<slug>/`). A user the policy rejects stays on Authentik's "access denied" page and never gets a token. Removing someone's access takes effect at their next login, i.e. within `refresh_token_ttl`.
+
 ## Endpoints added by auth.apply()
 
 | Endpoint | Purpose |
@@ -82,7 +106,8 @@ Google Cloud Console setup: add `https://my-server.fly.dev/oauth/google/callback
 | `GET /authorize` | Starts OAuth flow → redirects to Google |
 | `POST /token` | Code/refresh → access token (JWT) |
 | `POST /revoke` | Token revocation |
-| `GET /oauth/google/callback` | Google callback |
+| `GET /oauth/google/callback` | Google callback (Google login) |
+| `GET /oauth/callback` | OIDC provider callback (OIDC login) |
 | `GET /.well-known/oauth-authorization-server` | AS metadata (RFC 8414) |
 | `GET /.well-known/oauth-protected-resource/mcp` | PRM (RFC 9728) |
 
@@ -91,12 +116,16 @@ Google Cloud Console setup: add `https://my-server.fly.dev/oauth/google/callback
 ```python
 MCPAuthConfig(
     base_url="https://my-server.fly.dev",  # required; no trailing slash
-    allowed_domain="mycompany.com",         # required; email domain for OAuth
+    allowed_domain="mycompany.com",         # required: "a.com", ["a.com", "b.com"], "a.com,b.com"
+                                           # or None (OIDC only: the provider decides)
 
     static_token=None,                     # Bearer token or None
     google_client_id=None,                 # Google OAuth credentials
     google_client_secret=None,
     jwt_secret=None,
+    oidc_issuer=None,                      # OIDC login instead of Google
+    oidc_client_id=None,
+    oidc_client_secret=None,
     db_path=Path("oauth.db"),              # SQLite file for OAuth state
 
     mcp_path="/mcp",                       # mount path for the MCP sub-app
@@ -113,10 +142,15 @@ MCPAuthConfig(
 ## Known limitations
 
 - **SQLite only.** Alternative backends are not supported in v0.1.
-- **Google only.** No other identity providers.
+- **One upstream per server.** Google or one OIDC provider, not both. The OIDC client uses `client_secret_post` and no upstream PKCE (it is a confidential client).
 - **Stale rows accumulate.** Expired states/codes/tokens are cleaned up lazily (on access) but no background sweep runs. Add a periodic `DELETE WHERE expires_at < now()` if needed.
 - **`JWT_SECRET` rotation** invalidates all active OAuth sessions (no grace period).
 - **No rate limiting.** Bearer token limits *who* can call but not *how often*.
+
+## Changelog
+
+- **v0.2.0** — Login through any OpenID Connect provider (`oidc_issuer`, `oidc_client_id`, `oidc_client_secret`; callback `/oauth/callback`). `allowed_domain` accepts several domains, or `None` with OIDC. `GoogleUpstream` / `OIDCUpstream` exported. Google mode unchanged.
+- **v0.1.0** — Initial release (extracted from pulse).
 
 ## Design decisions vs pulse
 
